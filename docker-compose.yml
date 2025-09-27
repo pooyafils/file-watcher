@@ -1,0 +1,132 @@
+version: '3.8'
+
+services:
+  minio:
+    image: minio/minio:latest
+    container_name: minios
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin123
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - iceberg_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  postgres-hive:
+    image: postgres:13
+    container_name: postgres-hives
+    environment:
+      POSTGRES_DB: hive_metastore
+      POSTGRES_USER: hive
+      POSTGRES_PASSWORD: hive123
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_hive_data:/var/lib/postgresql/data
+    networks:
+      - iceberg_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hive -d hive_metastore"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  hive-metastore:
+    build:
+      context: .
+      dockerfile: hive-metastore.Dockerfile
+    container_name: hive-metastores
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      SERVICE_OPTS: >
+        -Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver
+        -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres-hive:5432/hive_metastore
+        -Djavax.jdo.option.ConnectionUserName=hive
+        -Djavax.jdo.option.ConnectionPassword=hive123
+      VERBOSE: "true"
+    volumes:
+      - iceberg_warehouse:/tmp/iceberg-warehouse
+      - hive_metastore_data:/tmp
+    ports:
+      - "9083:9083"
+    depends_on:
+      postgres-hive:
+        condition: service_healthy
+    networks:
+      - iceberg_network
+
+  starrocks-fe:
+    image: starrocks/fe-ubuntu:latest
+    container_name: starrocks-fes
+    privileged: true
+    security_opt:
+      - seccomp:unconfined
+    cap_add:
+      - SYS_PTRACE
+    ports:
+      - "8030:8030"   # FE HTTP
+      - "9030:9030"   # FE MySQL client
+    networks:
+      - iceberg_network
+    environment:
+      - TZ=Asia/Shanghai
+      - JAVA_TOOL_OPTIONS=-Djdk.attach.allowAttachSelf=true
+      - MINIO_ENDPOINT=http://minio:9000
+      - MINIO_ACCESS_KEY=minioadmin
+      - MINIO_SECRET_KEY=minioadmin123
+    volumes:
+      - ./fe-meta:/opt/starrocks/fe/meta
+      - ./init:/docker-entrypoint-initdb.d
+    depends_on:
+      - minio
+    command: >
+      bash -c "/opt/starrocks/fe/bin/start_fe.sh --daemon; tail -f /opt/starrocks/fe/log/fe.out"
+
+  starrocks-be:
+    image: starrocks/be-ubuntu:latest
+    container_name: starrocks-bes
+    privileged: true
+    security_opt:
+      - seccomp:unconfined
+    cap_add:
+      - SYS_PTRACE
+    depends_on:
+      - starrocks-fe
+      - minio
+    ports:
+      - "8040:8040"   # BE Web UI
+      - "9050:9050"   # BE heartbeat
+    networks:
+      - iceberg_network
+    environment:
+      - TZ=Asia/Shanghai
+      - JAVA_TOOL_OPTIONS=-Djdk.attach.allowAttachSelf=true
+      - MINIO_ENDPOINT=http://minio:9000
+      - MINIO_ACCESS_KEY=minioadmin
+      - MINIO_SECRET_KEY=minioadmin123
+      - FE_SERVICE=starrocks-fe
+      - FE_QUERY_PORT=9030
+    volumes:
+      - ./be-storage:/opt/starrocks/be/storage
+    command: >
+      bash -c "/opt/starrocks/be/bin/start_be.sh --daemon; tail -f /opt/starrocks/be/log/be.out"
+
+volumes:
+  minio_data:
+  postgres_hive_data:
+  iceberg_warehouse:
+  hive_metastore_data:
+
+networks:
+  iceberg_network:
+    driver: bridge 
